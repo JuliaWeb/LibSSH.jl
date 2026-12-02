@@ -754,6 +754,21 @@ function _exec_command(process::SshProcess)
     # execute()); wait for it to finish reading.
     ret = wait(sshchan)
 
+    # wait() returns at EOF, but the server is free to send the exit status
+    # (or signal) after EOF, and OpenSSH often does. So keep processing packets
+    # until we get it, which will trigger the exit status callback. If the
+    # remote closes the channel without sending one we stop too.
+    if ret == SSH_EOF
+        _session_trywait(session) do
+            rc = lib.ssh_channel_get_exit_state(sshchan, C_NULL, C_NULL, C_NULL)
+            if rc == SSH_AGAIN && lib.ssh_channel_is_closed(sshchan) != 0
+                SSH_OK
+            else
+                rc
+            end
+        end
+    end
+
     # Close the channel
     if iswritable(sshchan)
         closewrite(sshchan)

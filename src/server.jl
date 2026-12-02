@@ -1070,8 +1070,10 @@ function exec_command(executor)
 
     # Clean up
     if isopen(sshchan)
-        channel_request_send_exit_status(sshchan, proc.exitcode)
+        # Note that we send EOF before the exit status (like OpenSSH can do) so
+        # that clients are tested against that ordering.
         closewrite(sshchan)
+        channel_request_send_exit_status(sshchan, proc.exitcode)
     end
 
     close(sshchan)
