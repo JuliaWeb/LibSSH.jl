@@ -7,6 +7,16 @@ CurrentModule = LibSSH
 This documents notable changes in LibSSH.jl. The format is based on [Keep a
 Changelog](https://keepachangelog.com).
 
+## [v1.3.2] - 2026-12-02
+
+### Fixed
+- Make [`run(cmd, ::Session)`](@ref) handle EOF's being sent before the command
+  exit code ([#56]).
+
+### Changed
+- Made some optimizations to improve performance of the [`Forwarder`](@ref)
+  ([#56]).
+
 ## [v1.3.1] - 2026-11-09
 
 ### Fixed

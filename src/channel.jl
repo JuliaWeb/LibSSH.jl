@@ -754,6 +754,21 @@ function _exec_command(process::SshProcess)
     # execute()); wait for it to finish reading.
     ret = wait(sshchan)
 
+    # wait() returns at EOF, but the server is free to send the exit status
+    # (or signal) after EOF, and OpenSSH often does. So keep processing packets
+    # until we get it, which will trigger the exit status callback. If the
+    # remote closes the channel without sending one we stop too.
+    if ret == SSH_EOF
+        _session_trywait(session) do
+            rc = lib.ssh_channel_get_exit_state(sshchan, C_NULL, C_NULL, C_NULL)
+            if rc == SSH_AGAIN && lib.ssh_channel_is_closed(sshchan) != 0
+                SSH_OK
+            else
+                rc
+            end
+        end
+    end
+
     # Close the channel
     if iswritable(sshchan)
         closewrite(sshchan)
@@ -912,7 +927,9 @@ Base.success(cmd::Union{Cmd, String}, session::Session) = success(run(cmd, sessi
 
 # Handler for receiving data from the server
 function _on_client_channel_data(session, sshchan, data, is_stderr, client)
-    _logcb(client, "Received $(length(data)) bytes from server")
+    if client.verbose
+        _logcb(client, "Received $(length(data)) bytes from server")
+    end
 
     try
         write(client.sock, data)
@@ -979,8 +996,9 @@ function _handle_forwarding_client(client)
     end
 
     # Ensure the channel is closed. Some read loop exit paths (e.g. IOError on
-    # the socket) don't call defer_close().
-    if isopen(client.sshchan)
+    # the socket) don't call defer_close(). It also needs freeing if the remote
+    # end closed it, otherwise libssh keeps calling its callbacks.
+    if isassigned(client.sshchan)
         close(client.sshchan; allow_fail=true)
     end
 
@@ -1234,6 +1252,9 @@ function _fwd_listen(forwarder::Forwarder)
                 rethrow()
             end
         end
+
+        # Drop finished clients
+        filter!(client -> !istaskdone(client.client_task) || isopen(client.sock), forwarder._clients)
 
         push!(forwarder._clients, _ForwardingClient(forwarder, sock))
         forwarder._next_client_id += 1
