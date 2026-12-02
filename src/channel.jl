@@ -927,7 +927,9 @@ Base.success(cmd::Union{Cmd, String}, session::Session) = success(run(cmd, sessi
 
 # Handler for receiving data from the server
 function _on_client_channel_data(session, sshchan, data, is_stderr, client)
-    _logcb(client, "Received $(length(data)) bytes from server")
+    if client.verbose
+        _logcb(client, "Received $(length(data)) bytes from server")
+    end
 
     try
         write(client.sock, data)
