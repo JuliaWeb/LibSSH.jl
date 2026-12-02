@@ -996,8 +996,9 @@ function _handle_forwarding_client(client)
     end
 
     # Ensure the channel is closed. Some read loop exit paths (e.g. IOError on
-    # the socket) don't call defer_close().
-    if isopen(client.sshchan)
+    # the socket) don't call defer_close(). It also needs freeing if the remote
+    # end closed it, otherwise libssh keeps calling its callbacks.
+    if isassigned(client.sshchan)
         close(client.sshchan; allow_fail=true)
     end
 
@@ -1251,6 +1252,9 @@ function _fwd_listen(forwarder::Forwarder)
                 rethrow()
             end
         end
+
+        # Drop finished clients
+        filter!(client -> !istaskdone(client.client_task) || isopen(client.sock), forwarder._clients)
 
         push!(forwarder._clients, _ForwardingClient(forwarder, sock))
         forwarder._next_client_id += 1
