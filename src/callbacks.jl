@@ -1,4 +1,4 @@
-function _c_to_jl(cvalue)
+function _c_to_jl(cvalue, callbacks, reuse::Bool)
     if cvalue isa Cstring
         unsafe_string(cvalue)
     elseif cvalue isa Cint
@@ -8,9 +8,26 @@ function _c_to_jl(cvalue)
     elseif cvalue isa Cchar
         Char(cvalue)
     elseif cvalue isa lib.ssh_session
-        Session(cvalue; own=false)
+        if !reuse
+            Session(cvalue; own=false)
+        elseif isnothing(callbacks._session)
+            callbacks._session = Session(cvalue; own=false)
+        else
+            # Reuse the cached wrapper instead of allocating one per callback
+            session = callbacks._session::Session
+            session.ptr = cvalue
+            session
+        end
     elseif cvalue isa lib.ssh_channel
-        SshChannel(cvalue; own=false)
+        if !reuse
+            SshChannel(cvalue; own=false)
+        elseif isnothing(callbacks._sshchan)
+            callbacks._sshchan = SshChannel(cvalue; own=false)
+        else
+            sshchan = callbacks._sshchan::SshChannel
+            sshchan.ptr = cvalue
+            sshchan
+        end
     elseif cvalue isa lib.ssh_key
         PKI.SshKey(cvalue; own=false)
     elseif cvalue isa lib.ssh_string
@@ -22,6 +39,13 @@ function _c_to_jl(cvalue)
         end
     else
         cvalue
+    end
+end
+
+# Unset the pointer of a non-owning wrapper passed to a callback
+function _clear_wrapper(arg)
+    if arg isa Session || arg isa SshChannel || arg isa PKI.SshKey
+        arg.ptr = nothing
     end
 end
 
@@ -42,21 +66,27 @@ function _callback_wrapper(key::Symbol, args...)
         return c_result
     end
 
+    # Claim the cached wrappers unless another callback (nested or on another
+    # thread) is using them
+    reuse = (@atomicreplace callbacks._wrappers_busy false => true).success
+
     # Convert the arguments (apart from the userdata)
-    converted_args = [_c_to_jl(arg) for arg in args[1:end - 1]]
+    converted_args = map(arg -> _c_to_jl(arg, callbacks, reuse), Base.front(args))
 
-    # Replace the two data arguments for the channel_data callback with a single array
-    if key == :channel_data
-        data_ptr::Ptr{Cvoid} = converted_args[3]
-        data_len::UInt = converted_args[4]
-        data = unsafe_wrap(Array, Ptr{UInt8}(data_ptr), data_len)
-        converted_args[3] = data
-        popat!(converted_args, 4)
-    end
-
-    # Call user handler
+    # Call user handler. Note that converted_args must not be reassigned (e.g.
+    # to a tuple of a different length) because that would make it
+    # type-unstable, which is significantly slower.
+    f = callbacks.functions[key]
     try
-        result = callbacks.functions[key](converted_args..., callbacks.userdata)
+        result = if key == :channel_data
+            # Replace the two data arguments for the channel_data callback with
+            # a single array.
+            session, sshchan, data_ptr, data_len, is_stderr = converted_args
+            data = unsafe_wrap(Array, Ptr{UInt8}(data_ptr), data_len)
+            f(session, sshchan, data, is_stderr, callbacks.userdata)
+        else
+            f(converted_args..., callbacks.userdata)
+        end
 
         # Only bother assigning the result if the return type is non-Nothing
         if jl_type != Nothing
@@ -67,11 +97,11 @@ function _callback_wrapper(key::Symbol, args...)
     end
 
     # Unset the pointers in any non-owning wrappers to ensure that they aren't
-    # used outside of the callback.
-    for arg in converted_args
-        if arg isa Session || arg isa SshChannel || arg isa PKI.SshKey
-            arg.ptr = nothing
-        end
+    # used outside of the callback. We use foreach() instead of a loop because
+    # it's unrolled over the tuple, which keeps it type-stable.
+    foreach(_clear_wrapper, converted_args)
+    if reuse
+        @atomic callbacks._wrappers_busy = false
     end
 
     # Attempt to convert the result to a C-compatible type
@@ -156,6 +186,10 @@ mutable struct ServerCallbacks
     jl_result_defaults::Dict{Symbol}
     jl_result_to_ctype::Dict{Symbol}
 
+    _session::Any
+    _sshchan::Any
+    @atomic _wrappers_busy::Bool
+
     @doc """
     $(TYPEDSIGNATURES)
 
@@ -206,7 +240,8 @@ mutable struct ServerCallbacks
                    Dict{Symbol, Any}(),
                    Dict{Symbol, Any}(),
                    Dict{Symbol, Any}(),
-                   Dict{Symbol, Any}())
+                   Dict{Symbol, Any}(),
+                   nothing, nothing, false)
 
         self.cb_struct = lib.ssh_server_callbacks_struct(sizeof(lib.ssh_server_callbacks_struct), # size (usually done with ssh_callback_init())
                                                          pointer_from_objref(self), # userdata points to self
@@ -300,6 +335,10 @@ mutable struct ChannelCallbacks
     jl_result_types::Dict{Symbol}
     jl_result_defaults::Dict{Symbol}
     jl_result_to_ctype::Dict{Symbol}
+
+    _session::Any
+    _sshchan::Any
+    @atomic _wrappers_busy::Bool
     cb_struct::lib.ssh_channel_callbacks_struct
 
     @doc """
@@ -380,7 +419,8 @@ mutable struct ChannelCallbacks
                    Dict{Symbol, Any}(),
                    Dict{Symbol, Any}(),
                    Dict{Symbol, Any}(),
-                   Dict{Symbol, Any}())
+                   Dict{Symbol, Any}(),
+                   nothing, nothing, false)
 
         cb_struct = lib.ssh_channel_callbacks_struct(sizeof(lib.ssh_channel_callbacks_struct), # size (see: ssh_callback_init())
                                                      pointer_from_objref(self), # userdata points to self
