@@ -84,6 +84,8 @@ Supported features:
 - Command execution: note that requested environment variables from the client
   are currently ignored, and the command output will only be sent back to the
   client after the command has finished.
+- PTYs for command execution, on Linux only. The command is run with `setsid`
+  from util-linux, and its output is sent back while it runs.
 - Direct port forwarding
 
 Unsupported features (that may be implemented in the future):

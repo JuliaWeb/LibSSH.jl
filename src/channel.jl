@@ -616,7 +616,11 @@ function _on_channel_data(session, sshchan, data, is_stderr, process)
     fd_msg = is_stderr ? "stderr" : "stdout"
     _log("channel_data $(length(data)) bytes from $fd_msg", process)
 
-    append!(is_stderr ? process.err : process.out, data)
+    if isnothing(process._stream)
+        append!(is_stderr ? process.err : process.out, data)
+    else
+        write(process._stream, data)
+    end
 
     return length(data)
 end
@@ -639,11 +643,21 @@ $(TYPEDEF)
 $(TYPEDFIELDS)
 
 This is analogous to `Base.Process`, it represents a command running over an
-SSH session. The stdout and stderr output are stored as byte arrays in
-`SshProcess.out` and `SshProcess.err` respectively. They can be converted to
-strings using e.g. `String(copy(process.out))`.
+SSH session.
+
+For a process started with [`run(::Union{Cmd, String}, ::Session)`](@ref), the
+stdout and stderr output are stored as byte arrays in `SshProcess.out` and
+`SshProcess.err` respectively. They can be converted to strings using
+e.g. `String(copy(process.out))`.
+
+A process started with [`open(::Union{Cmd, String}, ::Session)`](@ref) is an
+`IO` instead and supports the usual `IO` methods (`read()`, `readavailable()`,
+`eof()`, `write()`, `closewrite()`, `isopen()`, etc). Its output can be read
+while the command runs and writing to it sends data to the command's stdin.
+`isopen()` is `true` until the command has finished or the process has been
+closed.
 """
-@kwdef mutable struct SshProcess
+@kwdef mutable struct SshProcess <: IO
     out::Vector{UInt8} = Vector{UInt8}()
     err::Vector{UInt8} = Vector{UInt8}()
 
@@ -652,6 +666,7 @@ strings using e.g. `String(copy(process.out))`.
 
     _sshchan::Union{SshChannel, Nothing} = nothing
     _task::Union{Task, Nothing} = nothing
+    _stream::Union{Base.BufferStream, Nothing} = nothing
     _verbose::Bool = false
 end
 
@@ -707,6 +722,11 @@ struct SshProcessFailedException <: Exception
 end
 
 function _exec_command(process::SshProcess)
+    _start_command(process)
+    _finish_command(process)
+end
+
+function _start_command(process::SshProcess; pty::Bool=false, term::String="", cols::Integer=0, rows::Integer=0)
     sshchan = process._sshchan
     session = sshchan.session
     is_cmd = process.cmd isa Cmd
@@ -739,6 +759,21 @@ function _exec_command(process::SshProcess)
         end
     end
 
+    if pty
+        # Only TTY_OP_END, otherwise libssh copies the modes of our own stdin,
+        # which may be in raw mode.
+        modes = UInt8[0]
+        ret = _session_trywait(session) do
+            GC.@preserve modes begin
+                lib.ssh_channel_request_pty_size_modes(sshchan, term, cols, rows, pointer(modes), length(modes))
+            end
+        end
+        if ret != SSH_OK
+            err = get_error(session)
+            throw(LibSSHException("Error from lib.ssh_channel_request_pty_size_modes(), could not allocate a PTY: '$(err)'"))
+        end
+    end
+
     # Make the request
     ret = _session_trywait(session) do
         GC.@preserve cmd_str begin
@@ -749,6 +784,12 @@ function _exec_command(process::SshProcess)
         err = get_error(session)
         throw(LibSSHException("Error from lib.ssh_channel_request_exec, could not execute command: $(err)"))
     end
+end
+
+function _finish_command(process::SshProcess)
+    sshchan = process._sshchan
+    session = sshchan.session
+    is_cmd = process.cmd isa Cmd
 
     # The actor polls the channel automatically (callbacks were set in
     # execute()); wait for it to finish reading.
@@ -922,6 +963,132 @@ $(TYPEDSIGNATURES)
 Check the command succeeded.
 """
 Base.success(cmd::Union{Cmd, String}, session::Session) = success(run(cmd, session; print_out=false))
+
+"""
+$(TYPEDSIGNATURES)
+
+Start a command on the remote host and return an [`SshProcess`](@ref) to
+interact with it, like `open(cmd, "r+")` for local commands. Reading from the
+process gives the command's stdout and stderr, and writing to it sends data to
+its stdin. Reads block until data arrives, and `eof()` returns `true` once the
+command has finished and all of its output has been read.
+
+Unlike [`run(::Union{Cmd, String}, ::Session)`](@ref) this throws immediately
+if the command could not be started.
+
+# Throws
+- [`LibSSHException`](@ref): if the PTY or the command could not be requested.
+
+# Arguments
+- `cmd`: The command to run.
+- `session`: The session to run the command over.
+- `pty=false`: Run the command in a pseudo-terminal, e.g. for interactive
+  programs. The server's default terminal modes are used. Note that a PTY
+  merges stderr into stdout and translates newlines to `\\r\\n`.
+- `term="xterm-256color"`: The terminal type, which the server puts in `TERM`.
+- `cols=80`, `rows=24`: The initial size of the PTY, see
+  [`change_pty_size()`](@ref).
+- `verbose=false`: Print debug logging messages.
+"""
+function Base.open(cmd::Union{Cmd, String}, session::Session;
+                   pty::Bool=false, term::String="xterm-256color", cols::Integer=80, rows::Integer=24,
+                   verbose::Bool=false)
+    process = SshProcess(; cmd, _verbose=verbose, _stream=Base.BufferStream())
+    callbacks = ChannelCallbacks(process;
+                                 on_eof=_on_channel_eof,
+                                 on_close=_on_channel_close,
+                                 on_data=_on_channel_data,
+                                 on_exit_status=_on_channel_exit_status)
+    process._sshchan = SshChannel(session)
+    set_channel_callbacks(process._sshchan, callbacks)
+
+    try
+        _start_command(process; pty, term, cols, rows)
+    catch
+        close(process._sshchan)
+        close(process._stream)
+        rethrow()
+    end
+
+    process._task = Threads.@spawn try
+        _finish_command(process)
+    finally
+        close(process._stream)
+    end
+
+    return process
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Do-block form of [`open(::Union{Cmd, String}, ::Session)`](@ref). The process is
+closed after `f(process)` returns, which ends the command if it's still running.
+"""
+function Base.open(f::Function, cmd::Union{Cmd, String}, session::Session; kwargs...)
+    process = open(cmd, session; kwargs...)
+    try
+        return f(process)
+    finally
+        close(process)
+    end
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Close the channel of a process started with [`open(::Union{Cmd,
+String}, ::Session)`](@ref) and wait for it to be cleaned up. If the command is
+still running it's ended by the server: commands in a PTY get a `SIGHUP`, others
+will see their stdin and stdout closed. A command ended like this usually has no
+exit status, so this doesn't throw a [`SshProcessFailedException`](@ref).
+"""
+function Base.close(process::SshProcess)
+    # Wake the task in _finish_command(), which closes the channel. Closing it
+    # here could free it while that task is still using it.
+    _finish_channel_poll(process._sshchan, nothing)
+
+    try
+        wait(process)
+    catch ex
+        if !(ex isa SshProcessFailedException)
+            rethrow()
+        end
+    end
+end
+
+"""
+$(TYPEDSIGNATURES)
+
+Change the size of the PTY of a process started with `open(cmd, session;
+pty=true)`. The remote program gets a `SIGWINCH`.
+
+# Throws
+- [`LibSSHException`](@ref): if the request could not be sent.
+
+Wrapper around [`lib.ssh_channel_change_pty_size()`](@ref).
+"""
+function change_pty_size(process::SshProcess, cols::Integer, rows::Integer)
+    sshchan = process._sshchan
+    ret = _session_call(sshchan.session, () -> lib.ssh_channel_change_pty_size(sshchan, cols, rows))
+    if ret != SSH_OK
+        throw(LibSSHException("Error from lib.ssh_channel_change_pty_size(): '$(get_error(sshchan.session))'"))
+    end
+end
+
+Base.isopen(process::SshProcess) = isopen(process._stream)
+Base.bytesavailable(process::SshProcess) = bytesavailable(process._stream)
+Base.readavailable(process::SshProcess) = readavailable(process._stream)
+Base.eof(process::SshProcess) = eof(process._stream)
+Base.read(process::SshProcess) = read(process._stream)
+Base.read(process::SshProcess, ::Type{UInt8}) = read(process._stream, UInt8)
+Base.unsafe_read(process::SshProcess, ptr::Ptr{UInt8}, nb::UInt) = unsafe_read(process._stream, ptr, nb)
+Base.readbytes!(process::SshProcess, a::Vector{UInt8}, nb::Integer=length(a)) = readbytes!(process._stream, a, Int(nb))
+
+Base.iswritable(process::SshProcess) = iswritable(process._sshchan)
+Base.write(process::SshProcess, x::UInt8) = write(process._sshchan, [x])
+Base.unsafe_write(process::SshProcess, ptr::Ptr{UInt8}, nb::UInt) = write(process._sshchan, unsafe_wrap(Array, ptr, nb))
+Base.closewrite(process::SshProcess) = closewrite(process._sshchan)
 
 ## Direct port forwarding
 

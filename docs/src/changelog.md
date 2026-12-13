@@ -7,6 +7,14 @@ CurrentModule = LibSSH
 This documents notable changes in LibSSH.jl. The format is based on [Keep a
 Changelog](https://keepachangelog.com).
 
+## Unreleased
+
+### Added
+- Implemented [`open(::Union{Cmd, String}, ::Session)`](@ref) to interact with
+  a running command, optionally in a PTY, through an [`SshProcess`](@ref), which
+  is now an `IO`. The PTY can be resized with [`change_pty_size()`](@ref).
+- The [`DemoServer`](@ref) now supports PTYs on Linux.
+
 ## [v1.3.2] - 2026-12-02
 
 ### Fixed

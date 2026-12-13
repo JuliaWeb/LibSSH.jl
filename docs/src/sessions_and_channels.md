@@ -117,6 +117,10 @@ Base.read(::Union{Cmd, String}, ::Session)
 Base.read(::Union{Cmd, String}, ::Session, ::Type{String})
 Base.readchomp(::Union{Cmd, String}, ::Session)
 Base.success(::Union{Cmd, String}, ::Session)
+Base.open(::Union{Cmd, String}, ::Session)
+Base.open(::Function, ::Union{Cmd, String}, ::Session)
+Base.close(::SshProcess)
+change_pty_size
 ```
 
 #### Direct port forwarding

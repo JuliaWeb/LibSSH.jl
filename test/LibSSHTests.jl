@@ -229,6 +229,11 @@ end
                     write(io, "foo\n")
                 end
                 @test String(take!(cmd_out)) == "foo\n"
+
+                # Test allocating a PTY
+                if Sys.islinux()
+                    @test startswith(readchomp(ssh_cmd(`-tt foo@localhost tty`)), "/dev/pts/")
+                end
             end
         end
         @info "Finished: Server / Command execution"
@@ -729,6 +734,31 @@ end
 
             # Test passing a String instead of a Cmd
             @test readchomp("echo foo", session) == "foo"
+
+            # Test interacting with a command through open()
+            open("read x && echo \$x", session) do process
+                write(process, "foo\n")
+                @test readline(process) == "foo"
+                @test eof(process)
+            end
+
+            if Sys.islinux()
+                # Test running a command in a PTY and resizing it
+                open("echo \$TERM && stty size && read x && stty size", session; pty=true, cols=100, rows=30) do process
+                    @test strip(readline(process)) == "xterm-256color"
+                    @test strip(readline(process)) == "30 100"
+                    ssh.change_pty_size(process, 120, 40)
+                    write(process, "\n")
+                    @test strip(read(process, String)) == "40 120"
+                end
+
+                # Closing the process should hang up the command
+                process = open("echo \$\$ && exec sleep 1000", session; pty=true)
+                pid = parse(Int, strip(readline(process)))
+                close(process)
+                @test !process_running(process)
+                @test timedwait(() -> !isdir("/proc/$(pid)"), 5) == :ok
+            end
 
             sshchan = ssh.SshChannel(session)
             close(sshchan)

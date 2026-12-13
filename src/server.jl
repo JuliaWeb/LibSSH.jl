@@ -589,7 +589,8 @@ end
 function on_channel_exec_request(session, sshchan, command, client)::Bool
     _add_log_event!(client, :channel_exec_request, "'$command'")
     owning_sshchan = find_unclaimed_channel(client, sshchan)
-    push!(client.channel_operations, CommandExecutor(client, command, owning_sshchan, client.env))
+    pty = pop!(client.pty_requests, sshchan.ptr, nothing)
+    push!(client.channel_operations, CommandExecutor(client, command, owning_sshchan, client.env, pty))
 
     return true
 end
@@ -630,7 +631,14 @@ end
 
 function on_channel_pty_request(session, sshchan, term, width, height, pxwidth, pxheight, client)::Bool
     _add_log_event!(client, :channel_pty_request, (term, width, height, pxwidth, pxheight))
-    return false
+
+    # Commands are run in the PTY with `setsid` from util-linux
+    if Sys.islinux()
+        client.pty_requests[sshchan.ptr] = (term, width, height)
+        return true
+    else
+        return false
+    end
 end
 
 function on_message(session, msg::lib.ssh_message, demo_server)::Bool
@@ -706,6 +714,7 @@ end
     sftp_session::Union{lib.sftp_session, Nothing} = nothing
 
     env::Dict{String, String} = Dict{String, String}()
+    pty_requests::Dict{lib.ssh_channel, Tuple{String, Int, Int}} = Dict{lib.ssh_channel, Tuple{String, Int, Int}}()
 
     task::Union{Task, Nothing} = nothing
     log_timeline::Vector = []
@@ -1033,6 +1042,27 @@ end
 
 function on_exec_channel_close(session, sshchan, executor)
     _add_log_event!(executor.client, :exec_channel_close, true)
+
+    # Closing the master hangs up the command
+    if executor.stdin isa Base.TTY
+        close(executor.stdin)
+    end
+end
+
+struct Winsize
+    row::UInt16
+    col::UInt16
+    xpixel::UInt16
+    ypixel::UInt16
+end
+
+function on_exec_channel_pty_window_change(session, sshchan, width, height, pxwidth, pxheight, executor)::Bool
+    _add_log_event!(executor.client, :exec_channel_pty_window_change, (width, height))
+    wait(executor._started_event)
+
+    # TIOCSWINSZ
+    ret = @ccall ioctl(executor.pty_master::Cint, 0x5414::Culong; Ref(Winsize(height, width, 0, 0))::Ref{Winsize})::Cint
+    return ret == 0
 end
 
 function on_exec_channel_data(session, sshchan, data, is_stderr, executor)
@@ -1053,20 +1083,61 @@ end
 
 function exec_command(executor)
     sshchan = executor.sshchan
-    cmd_stdout = ChannelBuffer(sshchan, false)
-    cmd_stderr = ChannelBuffer(sshchan, true)
-
-    # Start the process and wait for it
     cmd_str = join(Base.shell_split(executor.command), " ")
-    cmd = setenv(ignorestatus(`sh -c $(cmd_str)`), executor.env)
-    proc = run(pipeline(cmd; stdin=executor.stdin, stdout=cmd_stdout, stderr=cmd_stderr); wait=false)
-    executor.process = proc
-    notify(executor._started_event)
-    wait(proc)
 
-    close(executor.stdin)
-    close(cmd_stdout)
-    close(cmd_stderr)
+    if isnothing(executor.pty)
+        cmd_stdout = ChannelBuffer(sshchan, false)
+        cmd_stderr = ChannelBuffer(sshchan, true)
+
+        # Start the process and wait for it
+        cmd = setenv(ignorestatus(`sh -c $(cmd_str)`), executor.env)
+        proc = run(pipeline(cmd; stdin=executor.stdin, stdout=cmd_stdout, stderr=cmd_stderr); wait=false)
+        executor.process = proc
+        notify(executor._started_event)
+        wait(proc)
+
+        close(executor.stdin)
+        close(cmd_stdout)
+        close(cmd_stderr)
+    else
+        term, cols, rows = executor.pty
+        master, slave = Ref{Cint}(), Ref{Cint}()
+        ret = @ccall openpty(master::Ptr{Cint}, slave::Ptr{Cint}, C_NULL::Ptr{Cvoid}, C_NULL::Ptr{Cvoid},
+                             Ref(Winsize(rows, cols, 0, 0))::Ref{Winsize})::Cint
+        Base.systemerror(:openpty, ret != 0)
+        # FD_CLOEXEC, otherwise the command inherits the master and closing
+        # ours doesn't hang it up.
+        @ccall fcntl(master[]::Cint, 2::Cint; 1::Cint)::Cint
+        executor.pty_master = master[]
+        executor.stdin = Base.TTY(RawFD(master[]))
+
+        # `setsid -c` makes the PTY the command's controlling terminal, so it
+        # gets a SIGHUP when the master is closed.
+        cmd = setenv(ignorestatus(`setsid -c sh -c $(cmd_str)`), merge(executor.env, Dict("TERM" => term)))
+        slave_fd = RawFD(slave[])
+        proc = run(pipeline(cmd; stdin=slave_fd, stdout=slave_fd, stderr=slave_fd); wait=false)
+        @ccall close(slave[]::Cint)::Cint
+        executor.process = proc
+        notify(executor._started_event)
+
+        # Reading the master fails with EIO once the command has exited
+        try
+            while true
+                data = readavailable(executor.stdin)
+                if isempty(data) || !isopen(sshchan)
+                    break
+                end
+                write(sshchan, data)
+            end
+        catch ex
+            if !(ex isa Base.IOError)
+                rethrow()
+            end
+        end
+
+        wait(proc)
+        close(executor.stdin)
+    end
 
     # Clean up
     if isopen(sshchan)
@@ -1119,23 +1190,26 @@ end
     command::String
     sshchan::SshChannel
     env::Dict{String, String}
+    pty::Union{Tuple{String, Int, Int}, Nothing} = nothing
     task::Union{Task, Nothing} = nothing
     process::Union{Base.Process, Nothing} = nothing
-    stdin::Base.PipeEndpoint = Base.PipeEndpoint()
+    stdin::Union{Base.PipeEndpoint, Base.TTY} = Base.PipeEndpoint()
+    pty_master::Cint = -1
 
     _started_event::Base.Event = Base.Event()
 end
 
-function CommandExecutor(client::Client, command::String, sshchan::SshChannel, env)
+function CommandExecutor(client::Client, command::String, sshchan::SshChannel, env, pty)
     if !sshchan.owning
         throw(ArgumentError("The passed SshChannel is non-owning, CommandExecutor requires an owning SshChannel"))
     end
 
-    executor = CommandExecutor(; client, command, sshchan, env)
+    executor = CommandExecutor(; client, command, sshchan, env, pty)
     callbacks = ChannelCallbacks(executor;
                                  on_data=on_exec_channel_data,
                                  on_eof=on_exec_channel_eof,
-                                 on_close=on_exec_channel_close)
+                                 on_close=on_exec_channel_close,
+                                 on_pty_window_change=on_exec_channel_pty_window_change)
     set_channel_callbacks(sshchan, callbacks)
 
     executor.task = Threads.@spawn try
@@ -1151,6 +1225,7 @@ end
 function Base.close(executor::CommandExecutor)
     wait(executor._started_event)
     kill(executor.process)
+    close(executor.stdin)
     wait(executor.task)
 end
 
